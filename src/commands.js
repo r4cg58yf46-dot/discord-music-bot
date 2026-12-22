@@ -1,7 +1,9 @@
+
 import { ChannelType, InteractionContextType, MessageFlags, PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { config, isHttpUrl } from './config.js';
 import { CHIME, playerFor, players, resolveSource, trackFromUrl } from './player.js';
 import { getAutoplaySetting, setAutoplaySetting } from './store.js';
+import yts from 'yt-search';
 
 const command = (name, description) =>
   new SlashCommandBuilder().setName(name).setDescription(description).setContexts(InteractionContextType.Guild);
@@ -9,8 +11,13 @@ const command = (name, description) =>
 export const commands = [
   command('play', 'Play an audio link or radio stream in your voice channel.')
     .addStringOption((o) => o.setName('url').setDescription('A direct http or https link to an audio file or stream').setRequired(true)),
+
+  command('ytsearch', 'Search YouTube videos.')
+    .addStringOption((o) => o.setName('name').setDescription('Song or video name').setRequired(true)),
+
   command('radio', 'Play one of the radio stations set for this bot.')
     .addStringOption((o) => o.setName('station').setDescription('The station').setRequired(true).setAutocomplete(true)),
+
   command('testsound', 'Play a short chime to check that voice works.'),
   command('skip', 'Skip to the next track.'),
   command('pause', 'Pause playback.'),
@@ -47,6 +54,32 @@ export async function handleAutocomplete(interaction) {
 
 export async function handleCommand(interaction) {
   const { commandName } = interaction;
+
+  if (commandName === 'ytsearch') {
+    const name = interaction.options.getString('name', true);
+    await interaction.deferReply();
+    try {
+      const result = await yts(name);
+      const videos = result.videos.slice(0, 5);
+
+      if (!videos.length) {
+        return interaction.editReply('ما لقيت نتائج للبحث.');
+      }
+
+      const list = videos.map((video, i) =>
+        `**${i + 1}. ${video.title}**\n⏱️ ${video.timestamp}\n🔗 ${video.url}`
+      ).join('\n\n');
+
+      return interaction.editReply({
+        content: `🔎 نتائج YouTube عن: **${name}**\n\n${list}`,
+        allowedMentions: { parse: [] },
+      });
+    } catch (error) {
+      console.error('YouTube search error:', error);
+      return interaction.editReply('تعذر البحث في YouTube حالياً. حاول مرة ثانية.');
+    }
+  }
+
   if (commandName === 'play' || commandName === 'radio' || commandName === 'testsound') return enqueue(interaction);
   if (commandName === 'autoplay') return autoplay(interaction);
 
@@ -71,7 +104,6 @@ export async function handleCommand(interaction) {
   }
 }
 
-/** /play, /radio and /testsound: find the track, join the member's channel, queue it. */
 async function enqueue(interaction) {
   const channel = interaction.member?.voice?.channel;
   if (!channel) return ephemeral(interaction, 'Join a voice channel first, then try again.');
@@ -95,12 +127,7 @@ async function enqueue(interaction) {
     const name = interaction.options.getString('station', true).trim();
     const station = config.stations.find((s) => s.name.toLowerCase() === name.toLowerCase());
     if (!station) {
-      return ephemeral(
-        interaction,
-        config.stations.length > 0
-          ? `There is no station called ${name}. Pick one from the list.`
-          : 'No radio stations are set yet. Add them as RADIO_STATIONS in the FadeHost panel, for example: Lofi|https://example.com/stream.mp3',
-      );
+      return ephemeral(interaction, config.stations.length > 0 ? `There is no station called ${name}. Pick one from the list.` : 'No radio stations are set yet. Add them as RADIO_STATIONS in the FadeHost panel.');
     }
     track = trackFromUrl(station.url, station.name);
   }
@@ -120,7 +147,6 @@ async function enqueue(interaction) {
   });
 }
 
-/** /autoplay set, off and show. Settings are saved, so they survive restarts and redeploys. */
 async function autoplay(interaction) {
   const sub = interaction.options.getSubcommand();
 
@@ -139,9 +165,8 @@ async function autoplay(interaction) {
   const channel = interaction.options.getChannel('channel', true);
   const source = interaction.options.getString('source') ?? '';
   const track = resolveSource(source);
-  if (!track) {
-    return ephemeral(interaction, 'The source has to be a direct http or https link, the name of a station from /radio, or empty for the test sound.');
-  }
+  if (!track) return ephemeral(interaction, 'The source has to be a direct http or https link, a station name, or empty for the test sound.');
+
   const permissions = channel.permissionsFor(interaction.guild.members.me);
   if (!permissions?.has(PermissionFlagsBits.ViewChannel) || !permissions.has(PermissionFlagsBits.Connect) || !permissions.has(PermissionFlagsBits.Speak)) {
     return ephemeral(interaction, `I need the View Channel, Connect and Speak permissions in ${channel}.`);
@@ -161,11 +186,10 @@ async function autoplay(interaction) {
   });
 }
 
-/** On start: autoplay where /autoplay set it, else where AUTOJOIN_CHANNEL_ID points. */
 export async function restoreAutoplay(client) {
   for (const guild of client.guilds.cache.values()) {
     const saved = await getAutoplaySetting(guild.id);
-    if (saved === false) continue; // turned off with /autoplay off
+    if (saved === false) continue;
     let channelId = saved?.channelId;
     let source = saved?.source;
     if (!saved && config.autojoinChannelId && guild.channels.cache.has(config.autojoinChannelId)) {
@@ -175,15 +199,11 @@ export async function restoreAutoplay(client) {
     if (!channelId) continue;
 
     const channel = guild.channels.cache.get(channelId);
-    if (!channel?.isVoiceBased()) {
-      console.error(`[music-bot] ${guild.name}: the autoplay channel ${channelId} is not a voice channel I can see. Set it again with /autoplay set.`);
-      continue;
-    }
+    if (!channel?.isVoiceBased()) continue;
+
     let track = resolveSource(source);
-    if (!track) {
-      console.error(`[music-bot] ${guild.name}: autoplay source "${source}" is not a link, a station from RADIO_STATIONS or testsound. Using the test sound.`);
-      track = CHIME;
-    }
+    if (!track) track = CHIME;
+
     await playerFor(guild)
       .setAutoplay(channel, track)
       .catch((err) => console.error(`[music-bot] ${guild.name}: ${err.message}`));
